@@ -225,6 +225,7 @@
     perDocGaps:{}, modelFailed:[], conflictDowngraded:0,
     rawGapCount:0, aggGapCount:0, overflowCount:0,
     droppedEvidenceRefs:0, droppedAggGaps:0, badRebuttalRefs:0,
+    layoutExcluded:0, layoutExcludedDocs:[], englishDocs:0,
     elapsedMs:0, failure:null, viewingHistory:null
   };
 
@@ -411,6 +412,9 @@
       droppedAggGaps: S.droppedAggGaps || 0,
       badRebuttalRefs: S.badRebuttalRefs || 0,
       conflictDowngraded: S.conflictDowngraded || 0,
+      layoutExcluded: S.layoutExcluded || 0,
+      layoutExcludedDocs: S.layoutExcludedDocs || [],
+      englishDocs: S.englishDocs || 0,
       elapsedMs: S.elapsedMs || 0,
       gaps: S.gaps,
       topics: S.topics
@@ -422,12 +426,13 @@
 
   /* ═════ 章节 / 引用功能（与构建期同一套规则） ═════ */
   const SEC_RULES = [
+    ['摘要', /^(摘\s*要|内容提要)/],
     ['局限', /研究局限|局限|不足与展望|进一步的?研究/],
     ['结论', /^结论|研究结论|结语|政策建议|讨论与启示/],
     ['结果', /实证结果|回归结果|结果分析|实证分析|检验结果|计量结果/],
-    ['方法', /研究方法|研究设计|模型设定|数据来源|变量说明|识别策略|样本选择/],
+    ['方法', /研究方法|研究设计|模型设定|数据来源|变量说明|识别策略|样本选择|^方法|^研究设计|^数据|^模型/],
     ['综述', /文献综述|理论基础|研究假设|文献回顾|理论分析/],
-    ['引言', /^引言|^绪论|^导论|问题的提出/]
+    ['引言', /^(引言|前\s*言|一、\s*引言|问题的提出|绪论|导论)/]
   ];
   const CONTRA = ['相反','矛盾','与之不同','不一致','存在分歧','质疑','有待商榷','并未','却与','不同于'];
   const SUPPORT = ['支持','印证','相一致','验证了','证实','同样发现'];
@@ -436,6 +441,51 @@
   const detectSec = l => { if(l.length>40) return null; for(const [n,re] of SEC_RULES){ if(re.test(l)) return n; } return null; };
   const roleOf = s => CONTRA.some(c=>s.includes(c)) ? 'contrast' : (SUPPORT.some(c=>s.includes(c)) ? 'support' : 'mention');
   const squeeze = s => s.replace(/([\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])/g, '$1');
+
+  /* P-25：中文 。！？； / 英文 .!?; + 空格 + 大写；缩写不切 */
+  const ABBREV_RE = /(?:\bet\s+al|\be\.g|\bi\.e|\bvs|\betc|\bfig|\bno|\bmr|\bms|\bmrs|\bdr|\bprof)\.$/i;
+  function splitSentences(text){
+    const out = [];
+    let start = 0;
+    for (let i=0;i<text.length;i++){
+      const ch = text[i];
+      if ('。！？；'.includes(ch)){
+        const part = text.slice(start, i+1).trim();
+        if (part) out.push(part);
+        start = i+1;
+      } else if ('.!?;'.includes(ch)){
+        const after = text.slice(i+1);
+        if (!/^\s+[A-Z]/.test(after)) continue;
+        const before = text.slice(Math.max(0, i-12), i+1);
+        if (ABBREV_RE.test(before)) continue;
+        const part = text.slice(start, i+1).trim();
+        if (part) out.push(part);
+        start = i+1;
+      }
+    }
+    const tail = text.slice(start).trim();
+    if (tail) out.push(tail);
+    return out;
+  }
+
+  /* 超 120 字才二级切分；在 ≤80 范围内找最近的逗号/分号，切完每段 ≤80 */
+  function splitLongSentence(s){
+    if (s.length <= 120) return [s];
+    const out = [];
+    let rest = s.trim();
+    while (rest.length > 80){
+      let cut = -1;
+      for (let i=Math.min(79, rest.length-1); i>=20; i--){
+        if ('，,；;'.includes(rest[i])){ cut = i; break; }
+      }
+      if (cut < 0) cut = Math.min(79, rest.length-1);
+      const part = rest.slice(0, cut+1).trim();
+      if (part) out.push(part);
+      rest = rest.slice(cut+1).trim();
+    }
+    if (rest) out.push(rest);
+    return out;
+  }
 
   /* ═════ 把 pdf.js 的 items 还原成「行」 ═════ */
   function itemsToLines(items){
@@ -451,6 +501,41 @@
       .map(([,arr]) => arr.sort((a,b)=>a.transform[4]-b.transform[4]).map(i=>i.str).join(''));
   }
 
+  const itemCenterX = it => it.transform[4] + (it.width || 0) / 2;
+
+  /* P-24：按页面中线 ±5% 判双栏；有跨中线的行时仍按单栏，避免单栏误判 */
+  function detectTwoColumns(items, width){
+    if (!width || items.length < 4) return false;
+    let left = 0, right = 0, mid = 0, crossItems = 0;
+    items.forEach(it => {
+      if (!it.str || !it.str.trim()) return;
+      if ((it.width || 0) > width * 0.65) return; // 全宽标题/摘要不参与栏判定
+      const n = String(it.str).replace(/\s/g,'').length;
+      const c = itemCenterX(it);
+      const x1 = it.transform[4] + (it.width || 0);
+      if (it.transform[4] < width * 0.55 && x1 > width * 0.45) crossItems++;
+      if (c < width * 0.45) left += n;
+      else if (c > width * 0.55) right += n;
+      else mid += n;
+    });
+    const total = left + right + mid;
+    if (total < 80) return false;
+    if (left < total * 0.22 || right < total * 0.22 || mid > total * 0.12) return false;
+    return crossItems <= items.length * 0.1;
+  }
+
+  function pageToLines(items, width){
+    if (!detectTwoColumns(items, width)) return { lines:itemsToLines(items), doubleColumn:false };
+    const mid = width / 2;
+    const full = [], left = [], right = [];
+    items.forEach(it => {
+      if (!it.str || !it.str.trim()) return;
+      if ((it.width || 0) > width * 0.65) full.push(it);
+      else (itemCenterX(it) < mid ? left : right).push(it);
+    });
+    return { lines:itemsToLines(full).concat(itemsToLines(left), itemsToLines(right)), doubleColumn:true };
+  }
+
   /* ═════ 单篇 PDF → 语句（带页码/章节/功能/上下文） ═════ */
   async function extractDoc(file, id){
     const deadline = Date.now() + 60000;
@@ -460,10 +545,14 @@
       docPromise = pdfjsLib.getDocument({ data: new Uint8Array(buf) }).promise;
       doc = await withTimeout(docPromise, deadline - Date.now(), 'EXTRACT_TIMEOUT');
       const pages = [];
+      let doubleColumnPages = 0;
       for (let p=1; p<=doc.numPages; p++){
         const page = await withTimeout(doc.getPage(p), deadline - Date.now(), 'EXTRACT_TIMEOUT');
         const tc = await withTimeout(page.getTextContent(), deadline - Date.now(), 'EXTRACT_TIMEOUT');
-        pages.push(itemsToLines(tc.items).map(s=>s.trim()).filter(Boolean));
+        const vp = page.getViewport({ scale:1 });
+        const pl = pageToLines(tc.items, vp.width);
+        if (pl.doubleColumn) doubleColumnPages++;
+        pages.push(pl.lines.map(s=>s.trim()).filter(Boolean));
       }
       const flat = pages.flat().join(' ');
       if (flat.replace(/\s/g,'').length < 200) return { id, title:file.name, error:'无文字层（扫描件）', fileRef:file };
@@ -483,13 +572,11 @@
         const prev = para.slice(-1), nxt = buf2[i].slice(0,1);
         para += (/[\u4e00-\u9fa5]/.test(prev) && /[\u4e00-\u9fa5]/.test(nxt)) ? buf2[i] : ' ' + buf2[i];
       }
-      let acc = '';
-      for (const s of para.split(/(?<=[。！？])/)){
-        if (!s.trim()) continue;
-        acc += s.trim();
-        if (acc.length >= 12){ seq.push({p:bufPage, sec:cur, t:acc}); acc=''; }
-      }
-      if (acc && seq.length) seq[seq.length-1].t += acc;
+      splitSentences(para).forEach(sent => {
+        splitLongSentence(sent).forEach(t => {
+          if (t) seq.push({p:bufPage, sec:cur, t});
+        });
+      });
       buf2 = [];
     };
     pages.forEach((pl, i) => {
@@ -509,7 +596,7 @@
     const cand = [];
     seq.forEach((s, i) => {
       const L = s.t.length;
-      if (L < 25 || L > 110) return;
+      if (L < 30 || L > 120) return;
       const role = roleOf(s.t);
       const bonus = (role!=='mention'?3:0) + (s.sec==='结论'||s.sec==='局限'?2:(s.sec==='方法'||s.sec==='结果'?1:0));
       cand.push({ i, s, role, bonus });
@@ -517,22 +604,37 @@
     cand.sort((a,b)=> b.bonus - a.bonus || a.i - b.i);
 
     const sents = [], seen = new Set();
-    for (const c of cand){
+    const pushSent = c => {
       const k = c.s.t.slice(0,24);
-      if (seen.has(k)) continue;
+      if (seen.has(k)) return false;
       seen.add(k);
       sents.push({
         p:c.s.p, sec:c.s.sec, t:c.s.t, role:c.role,
         pre: c.i>0 ? seq[c.i-1].t.slice(-50) : '',
         nxt: c.i+1<seq.length ? seq[c.i+1].t.slice(0,50) : ''
       });
+      return true;
+    };
+    /* P-26：先保证摘要/引言/方法/结论各至少 1 条，再按排序补足 */
+    ['摘要','引言','方法','结论'].forEach(sec => {
+      const c = cand.find(x => x.s.sec === sec);
+      if (c) pushSent(c);
+    });
+    for (const c of cand){
+      pushSent(c);
       if (sents.length >= 26) break;
     }
+    const cjkCount = (flat.match(/[\u4e00-\u9fa5]/g) || []).length;
+    const latinCount = (flat.match(/[A-Za-z]/g) || []).length;
+    const lang = latinCount > 200 && latinCount > cjkCount * 2 ? 'en' : 'zh';
     return {
       id, title:file.name.replace(/\.pdf$/i,''), file:file.name, sents,
       fullText: seq.map(s=>s.t).join('\n'),
       pageTexts: cleanPages.map(a=>a.join('').replace(/\s+/g,'')),
-      fileRef:file
+      fileRef:file,
+      doubleColumnPages,
+      pageCount:pages.length,
+      lang
     };
     } catch(e){
       if (e && e.code === 'EXTRACT_TIMEOUT'){
@@ -549,7 +651,7 @@
   }
 
   /* ═════ 模型调用 ═════ */
-  const SYS = `你是学术研究方法专家。下面给出一篇中文文献的原文语句，每条带 [文献编号|页码|章节|引用功能] 标记。
+  const SYS = `你是学术研究方法专家。下面给出一篇文献的原文语句（中文或英文），每条带 [文献编号|页码|章节|引用功能] 标记。
 
 请找出研究缺口。规则：
 1. 类型只能是 G-THEORY（理论空白）/ G-METHOD（方法局限）/ G-CONTEXT（情境未验证）/ G-CONFLICT（结论矛盾）/ G-PRACTICE（实践未覆盖）
@@ -559,7 +661,8 @@
    - feasibility：可行性 1–5 的整数（以我这批文献与常规硕士论文条件，这个缺口是否做得出来）
    - novelty：创新性 1–5 的整数（相对现有文献的新意）
    - risk：风险，只能是 low / medium / high
-5. 只输出 JSON，不要解释
+5. 段落对应：G-METHOD 主要引用「方法」段证据；G-CONTEXT 主要引用「引言」或「结论」段证据；其他类型按证据所在段
+6. 只输出 JSON，不要解释
 
 输出结构：
 {"gaps":[{"type":"G-METHOD","statement":"一句话描述缺口","confidence":"high|medium|low","feasibility":3,"novelty":4,"risk":"medium","evidence":[{"doc":"文献编号","page":页码,"quote":"逐字原文"}]}]}`;
@@ -611,15 +714,48 @@
       throw e;
     }
     if (MOCK === 'empty') return { choices:[{ message:{content:''}, finish_reason:'length' }], usage };
+    if (MOCK === 'filter' || MOCK === 'content_filter') return { choices:[{ message:{content:''}, finish_reason:'content_filter' }], usage };
     if (MOCK === 'nojson') return { choices:[{ message:{content:'（故障注入）这里没有 JSON'}, finish_reason:'stop' }], usage };
     if (MOCK === 'schema') return { choices:[{ message:{content:'{"foo":1}'}, finish_reason:'stop' }], usage };
     return null;
   }
 
   /* AC-10：单篇调用，60 秒超时只跳过该篇；其余可恢复输出错误重试 1 次 */
+  /* P-26：摘要 + 引言 + 研究方法 + 结论；每篇按 1 汉字≈1 token 截到 ≤3000 */
+  const MODEL_SECTIONS = ['摘要','引言','方法','结论'];
+  function selectModelSents(doc, maxChars){
+    const limit = maxChars || 3000;
+    const groups = new Map(MODEL_SECTIONS.map(s => [s, []]));
+    (doc.sents || []).forEach(s => {
+      if (groups.has(s.sec)) groups.get(s.sec).push(s);
+    });
+    const picked = [];
+    let used = 0;
+    const cost = s => s.t.length + 24;
+    const add = (s, cap) => {
+      const c = cost(s);
+      if (used + c > cap || used + c > limit) return false;
+      picked.push(s);
+      used += c;
+      return true;
+    };
+    const quota = Math.floor(limit / MODEL_SECTIONS.length);
+    MODEL_SECTIONS.forEach((sec, idx) => {
+      const cap = Math.min(limit, (idx + 1) * quota);
+      for (const s of groups.get(sec) || []) add(s, cap);
+    });
+    (doc.sents || []).forEach(s => {
+      if (picked.indexOf(s) < 0) add(s, limit);
+    });
+    return { sents:picked, chars:used };
+  }
+
   async function callModel(doc, keywords){
+    const slices = selectModelSents(doc, 3000);
+    doc.modelChars = slices.chars;
+    doc.modelSents = slices.sents.length;
     const lines = [];
-    doc.sents.slice(0,8).forEach(s =>
+    slices.sents.forEach(s =>
       lines.push(`[${doc.id}|p${s.p}|${s.sec}|${s.role}] ${s.t}`));
     const dir = keywords.length ? `\n研究方向/关键词：${keywords.join('、')}\n请优先围绕该方向找缺口；但只为确实有证据的缺口输出结果。` : '';
     const user = `文献语句如下：\n\n${lines.join('\n')}\n${dir}`;
@@ -1208,7 +1344,7 @@
             <div style="min-width:0">
               <div style="font-weight:600">${esc(r.time)}</div>
               <div class="meta">文献 ${r.summary.docs} 篇${r.summary.skipped ? '（跳过 ' + r.summary.skipped + ' 篇）' : ''}${r.summary.failed ? '（未完成 ' + r.summary.failed + ' 篇）' : ''} · 方向：${esc(r.keywords || '未指定')}</div>
-              <div class="meta">缺口 ${r.aggGapCount || r.gaps.length} 个（逐篇原始 ${r.rawGapCount || r.gaps.length}） · 题目 ${r.topics.length} 条${r.overflowCount ? ' · 另有 ' + r.overflowCount + ' 个未展开' : ''} · ${esc(r.model || '')} · 丢弃引句 ${r.dropped || 0} 条 · 耗时 ${secText(r.elapsedMs)}</div>
+              <div class="meta">缺口 ${r.aggGapCount || r.gaps.length} 个（逐篇原始 ${r.rawGapCount || r.gaps.length}） · 题目 ${r.topics.length} 条${r.overflowCount ? ' · 另有 ' + r.overflowCount + ' 个未展开' : ''}${r.layoutExcluded ? ' · 复杂版面排除 ' + r.layoutExcluded + ' 篇' : ''}${r.englishDocs ? ' · 英文 ' + r.englishDocs + ' 篇' : ''} · ${esc(r.model || '')} · 丢弃引句 ${r.dropped || 0} 条 · 耗时 ${secText(r.elapsedMs)}</div>
             </div>
             <div class="row" style="flex:none">
               <button class="btn sm" data-open="${esc(r.id)}">打开</button>
@@ -1242,6 +1378,9 @@
       S.droppedEvidenceRefs = r.droppedEvidenceRefs || 0;
       S.droppedAggGaps = r.droppedAggGaps || 0;
       S.badRebuttalRefs = r.badRebuttalRefs || 0;
+      S.layoutExcluded = r.layoutExcluded || 0;
+      S.layoutExcludedDocs = r.layoutExcludedDocs || [];
+      S.englishDocs = r.englishDocs || 0;
       S.perDoc = null;
       S.perDocGaps = {};
       S.modelFailed = [];
@@ -1306,8 +1445,13 @@
   }
 
   /* 统一落结果：逐篇校验 → 跨篇聚合/反证 → 最多 3 条题目 */
+  function layoutExcludedStats(perDoc){
+    return (perDoc || []).filter(s => s.raw > 0 && s.accepted / s.raw < 0.5);
+  }
+
   async function finishAnalysis(allGaps, usable, bad, failed, kws, startedAt, addElapsed){
-    const { kept, dropped, rawCount, acceptedCount, perDoc } = verifyQuotes({ gaps: allGaps }, usable);
+    const vq = verifyQuotes({ gaps: allGaps }, usable);
+    const dropped = vq.dropped, rawCount = vq.rawCount, acceptedCount = vq.acceptedCount, perDoc = vq.perDoc;
     S.dropped = dropped;
     S.rawCount = rawCount;
     S.acceptedCount = acceptedCount;
@@ -1321,6 +1465,22 @@
     S.droppedAggGaps = 0;
     S.badRebuttalRefs = 0;
     S.conflictDowngraded = 0;
+    S.layoutExcluded = 0;
+    S.layoutExcludedDocs = [];
+    S.englishDocs = usable.filter(d => d.lang === 'en').length;
+
+    /* P-24/C9：单篇引句命中率 <50% → 整篇标记「复杂版面已排除」并不参与聚合 */
+    const layoutBad = layoutExcludedStats(perDoc);
+    S.layoutExcluded = layoutBad.length;
+    S.layoutExcludedDocs = layoutBad.map(s => s.title);
+    const badIds = new Set(layoutBad.map(s => s.id));
+    usable.forEach(d => {
+      if (badIds.has(d.id)){ d.layoutExcluded = true; d.layoutReason = '复杂版面已排除'; }
+    });
+    let kept = vq.kept
+      .map(g => Object.assign({}, g, { evs:g.evs.filter(e => !badIds.has(e.docId)) }))
+      .filter(g => g.evs.length);
+
     const finishElapsed = () => {
       S.elapsedMs = addElapsed ? S.elapsedMs + (Date.now() - startedAt) : (Date.now() - startedAt);
     };
@@ -1329,6 +1489,7 @@
       let detail = rawCount
         ? `模型返回 ${rawCount} 条证据卡，逐字校验通过 0 条，已丢弃 ${dropped.length} 条。`
         : '模型本次没有返回任何证据卡（0 条），没有可核对的原文证据。';
+      if (S.layoutExcluded) detail += ` 另有 ${S.layoutExcluded} 篇因单篇命中率低于 50% 被标记「复杂版面已排除」。`;
       if (failed.length) detail += ` 另有 ${failed.length} 篇未完成。`;
       S.failure = {
         kind:'no_evidence',
@@ -1338,7 +1499,7 @@
           ? '引句必须与原文逐字一致才会保留。可点「重试」；仍失败请换一批文献或调整研究方向。'
           : '可能是文献语句与研究方向不匹配，或模型没有按格式输出。可先点「重试」；仍失败请换一批文献。',
         perDoc,
-        failed: failed.map(x => ({ title: x.doc.title, reason: x.reason })),
+        failed: failed.map(x => ({ id:x.doc.id, title: x.doc.title, reason: x.reason })),
         canRetry: true
       };
       finishElapsed();
@@ -1408,6 +1569,7 @@
     S.perDocGaps = {}; S.modelFailed = []; S.conflictDowngraded = 0;
     S.rawGapCount = 0; S.aggGapCount = 0; S.overflowCount = 0;
     S.droppedEvidenceRefs = 0; S.droppedAggGaps = 0; S.badRebuttalRefs = 0;
+    S.layoutExcluded = 0; S.layoutExcludedDocs = []; S.englishDocs = 0;
     S.elapsedMs = 0; S.failure = null; S.viewingHistory = null;
     const t0 = Date.now();
 
@@ -1525,9 +1687,10 @@
     if (f.detail) html += `<div class="meta" style="margin-top:8px">${esc(f.detail)}</div>`;
     if (f.hint) html += `<div class="note info" style="text-align:left">${esc(f.hint)}</div>`;
     if (f.kind === 'no_evidence' && f.perDoc && f.perDoc.length){
+      const failReasons = new Map((f.failed || []).map(x => [x.id, x.reason]));
       html += `<div class="listhead bad" style="text-align:left">逐篇丢弃统计</div>
         <ul class="files" style="text-align:left">${f.perDoc.map(d =>
-          `<li><span class="nm">${esc(d.title || d.id)}</span><span class="st">返回 ${d.raw} 张 · 丢弃 ${d.dropped} 张 · 通过 ${d.accepted} 张</span></li>`
+          `<li><span class="nm">${esc(d.title || d.id)}</span><span class="st">返回 ${d.raw} 张 · 丢弃 ${d.dropped} 张 · 通过 ${d.accepted} 张${failReasons.get(d.id) ? ' · ' + esc(failReasons.get(d.id)) : ''}</span></li>`
         ).join('')}</ul>`;
     }
     if (f.failed && f.failed.length){
@@ -1629,10 +1792,18 @@
       ? `<div class="note warn" style="margin-top:10px;text-align:left">跨篇归并校验：丢弃 ${dropParts.join('、')}。</div>`
       : '';
     const histNote = S.viewingHistory ? `<div class="note warn" style="margin-top:10px">你正在查看 <b>${esc(S.viewingHistory)}</b> 的历史结果（只读快照）。</div>` : '';
+    const layoutNote = S.layoutExcluded
+      ? `<div class="note warn" style="margin-top:10px;text-align:left"><b>${S.layoutExcluded} 篇因单篇引句命中率低于 50%，已标记「复杂版面已排除」</b>${(S.layoutExcludedDocs||[]).length ? '：' + S.layoutExcludedDocs.slice(0,3).map(esc).join('、') + ((S.layoutExcludedDocs||[]).length>3?' 等':'') : ''}。</div>`
+      : '';
+    const englishNote = S.englishDocs
+      ? `<div class="note warn" style="margin-top:10px;text-align:left"><b>本批含 ${S.englishDocs} 篇英文文献</b>：可解析，但英文分句与证据卡质量不作保证（A8）。</div>`
+      : '';
     const head = el('div','card');
     head.innerHTML = `<h2>第 3 步 · 结果</h2>
       <div class="hintline">本页怎么做：按排序分从高到低看，点开题目核对引句；拿不准的证据标「存疑」，它所属的题目会自动降级。</div>
       ${histNote}
+      ${layoutNote}
+      ${englishNote}
       <div class="meta">可用文献 ${sum.docs} 篇${failedCount ? ' · 未完成 ' + failedCount + ' 篇' : ''} · 缺口 <b>${aggGapCount}</b> 个（逐篇原始 ${rawGapCount} 个，归并后 ${aggGapCount} 个） · 题目 ${S.topics.length} 条${
         sum.skipped ? ' · 跳过 ' + sum.skipped + ' 篇（无法提取文字层）' : ''}</div>
       <div class="note info" style="margin-top:10px"><b>引句已做逐字校验</b>：模型返回的每条引句都在原文中比对过，未命中的已丢弃${
