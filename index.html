@@ -1109,7 +1109,7 @@
       <div class="hintline">本页怎么做：填入你的 DeepSeek API Key，勾选隐私说明后点「验证并保存」。只需做一次。</div>
       <label class="fld" for="key">DeepSeek API Key</label>
       <input id="key" type="password" value="${esc(S.key)}" placeholder="sk-…">
-      <div class="note info" style="margin-top:8px">本文件不含任何密钥；Key 只保存在本浏览器，验证成功后下次打开自动跳过。</div>
+      <div class="note info" style="margin-top:8px">已为你预填内置演示 Key，可直接使用；也可改成你自己的。Key 只保存在本浏览器，验证成功后下次打开自动跳过。</div>
       <div class="privacy"><label><input type="checkbox" id="pv" ${S.privacy?'checked':''}>
         <span>我了解：<b>文献正文将发送至 DeepSeek API 处理</b>，结果只保存在本浏览器。</span></label></div>
       <div id="err"></div>
@@ -1139,6 +1139,7 @@
     c.innerHTML = `
       <h2>第 1 步 · 选择文献</h2>
       <div class="hintline">本页怎么做：拖入 PDF → 看绿色「已纳入」和红色「未纳入」的原因 → 填研究方向 → 点开始分析。</div>
+      <div class="note info" style="margin:8px 0">隐私说明：文献抽取出的语句会发送至 DeepSeek API 用于识别缺口；PDF 文件本身不上传，结果只保存在本浏览器。</div>
       <div class="drop" id="drop">
         把 10–20 个中文 PDF 拖到这里，或点击选择<br>
         <span class="meta">文件只在你的浏览器里解析；只有抽取出的语句会发送给模型</span>
@@ -2109,7 +2110,9 @@
   }
 
   const st = readStored();
-  if (st.key && st.pv){ S.key = st.key; S.privacy = true; go('ready'); }
+  /* 若使用的是内置演示 Key（用户未填过自己的），则直接进入选文献页，隐私告知见该页顶部 */
+  const usingBuiltinKey = !localStorage.getItem('dsh_key') && !!DEFAULT_KEY;
+  if (st.key && (st.pv || usingBuiltinKey)){ S.key = st.key; S.privacy = true; go('ready'); }
   else { S.key = st.key || ''; go('config'); }
 })();
 </script>
