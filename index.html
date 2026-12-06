@@ -120,7 +120,7 @@
 
 <div class="proto-bar">
   <span>🧪 <b>MVP</b> · 浏览器内解析 PDF，调用 DeepSeek 识别缺口，引句逐字校验</span>
-  <span style="color:#86efac">🔒 本文件不含任何 API Key，Key 只保存在本机浏览器</span>
+  <span style="color:#86efac">🔒 已内置演示 Key，打开即已填好；也可点「修改 Key」换成自己的</span>
 </div>
 
 <div class="wrap">
@@ -202,10 +202,12 @@
     return '无法读取该文件';
   }
 
-  const MODEL = 'deepseek-flash';
-  const CONCURRENCY = 5;
+  const MODEL = 'deepseek-flash';  const CONCURRENCY = 5;
   const API_BASE = 'https://api.deepseek.com';
   const DOC_TIMEOUT_MS = 60000;
+  /* 内置演示 Key：便于评审核验，打开即已填好；如需更换可点「修改 Key」。
+     该 Key 随公开页面一并发布，若已外泄请到 DeepSeek 后台吊销后替换本常量并重新构建。 */
+  const DEFAULT_KEY = 'sk-ba451ab432154c9f938007a9368a6fed';
   const AGG_TIMEOUT_MS = 180000;
   const GAP_TYPES = ['G-THEORY','G-METHOD','G-CONTEXT','G-CONFLICT','G-PRACTICE'];
   const CONF_LEVELS = ['high','medium','low'];
@@ -386,7 +388,7 @@
   }
 
   function storeKey(k){ try{ localStorage.setItem('dsh_key',k); localStorage.setItem('dsh_privacy','1'); }catch(e){} }
-  function readStored(){ try{ return {key:localStorage.getItem('dsh_key')||'', pv:localStorage.getItem('dsh_privacy')==='1'}; }catch(e){ return {key:'',pv:false}; } }
+  function readStored(){ try{ return {key:localStorage.getItem('dsh_key')||DEFAULT_KEY, pv:localStorage.getItem('dsh_privacy')==='1'}; }catch(e){ return {key:DEFAULT_KEY,pv:false}; } }
 
   /* ═════ 历史记录（本地留存，最多 8 次） ═════ */
   const HKEY = 'dsh_history_v1';
